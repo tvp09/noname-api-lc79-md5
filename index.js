@@ -16,8 +16,11 @@ const FILE = path.join(
   'lichsulc79md5.json'
 );
 
-const MAX = 200, MIN_WINDOW = 15, WINDOW = 200;
-const INTERVAL = 5000, VERSION = 'six-points-v11';
+const MAX = 200;
+const MIN_WINDOW = 15;
+const WINDOW = 200;
+const INTERVAL = 5000;
+const VERSION = 'six-points-v12';
 
 const CAUTION_WINDOW = 30;
 const CAUTION_LIMIT = 0.92;
@@ -35,7 +38,7 @@ app.use((req, res, next) => {
 });
 
 // ==========================================
-// UTILITIES AND FIFO STORAGE
+// UTILITIES
 // ==========================================
 
 const vnTime = () =>
@@ -79,6 +82,7 @@ const empty = () => ({
 // ==========================================
 
 function load() {
+
   if (!fs.existsSync(FILE)) {
     return empty();
   }
@@ -121,10 +125,11 @@ function load() {
 let db = load();
 
 // ==========================================
-// FIFO STORAGE MAX 200
+// FIFO STORAGE 200 SESSIONS
 // ==========================================
 
 function commit(next) {
+
   next.history =
     next.history.slice(-MAX);
 
@@ -145,12 +150,16 @@ function commit(next) {
     'utf8'
   );
 
-  fs.renameSync(FILE + '.tmp', FILE);
+  fs.renameSync(
+    FILE + '.tmp',
+    FILE
+  );
 
   db = next;
 }
 
 function recent(h, start) {
+
   const rows = h
     .filter(r => r.id >= start)
     .slice(-WINDOW);
@@ -170,7 +179,7 @@ function recent(h, start) {
 }
 
 // ==========================================
-// SIX COMPLEMENTARY MODELS
+// MODEL UTILITIES
 // ==========================================
 
 const sign = c =>
@@ -179,203 +188,298 @@ const sign = c =>
 const decay = (age, half) =>
   2 ** (-age / half);
 
+const bound = (v, lo, hi) =>
+  Math.max(lo, Math.min(hi, v));
+
 // ==========================================
 // ALGORITHM 01
-// BAYESIAN FREQUENCY
+// ADAPTIVE BAYESIAN FREQUENCY
 // ==========================================
 
 function frequency(s) {
-  return beta(
-    countT(s),
-    s.length,
-    6
-  );
+
+  let t = 0;
+  let n = 0;
+
+  for (let i = 0; i < s.length; i++) {
+
+    const w = decay(
+      s.length - 1 - i,
+      18
+    );
+
+    t += w * Number(s[i] === 't');
+    n += w;
+  }
+
+  return beta(t, n, 4);
 }
 
 // ==========================================
 // ALGORITHM 02
-// CHANGE POINT MIXTURE
+// RUN HAZARD AND REVERSAL ESTIMATION
 // ==========================================
 
-function regime(s) {
-
-  function logEvidence(t, n) {
-    let v = 0;
-
-    for (let j = 0; j < t; j++) {
-      v += Math.log(j + 2);
-    }
-
-    for (let j = 0; j < n - t; j++) {
-      v += Math.log(j + 2);
-    }
-
-    for (let j = 0; j < n; j++) {
-      v -= Math.log(j + 4);
-    }
-
-    return v;
-  }
+function runHazard(s) {
 
   const n = s.length;
-  const t = countT(s);
 
-  const base = logEvidence(t, n);
+  const runs = Array(n).fill(1);
 
-  let sum = beta(t, n, 2);
-  let total = 1;
+  for (let i = 1; i < n; i++) {
 
-  const cuts = [8, 15, 30, 60]
-    .filter(k => k <= n - 8);
-
-  for (const k of cuts) {
-
-    const r = countT(
-      s.slice(-k)
-    );
-
-    const gain =
-      logEvidence(r, k) +
-      logEvidence(t - r, n - k) -
-      base;
-
-    const w =
-      Math.exp(Math.min(8, gain)) *
-      0.25 / cuts.length;
-
-    sum += w * beta(r, k, 2);
-    total += w;
+    if (s[i] === s[i - 1]) {
+      runs[i] = runs[i - 1] + 1;
+    }
   }
 
-  return sum / total;
+  let same = 0;
+  let total = 0;
+
+  for (let i = 1; i < n; i++) {
+
+    const distance = Math.abs(
+      Math.log2(
+        runs[i - 1] / runs[n - 1]
+      )
+    );
+
+    const w =
+      decay(n - 1 - i, 24) *
+      Math.exp(-1.5 * distance);
+
+    total += w;
+
+    same += w * Number(
+      s[i] === s[i - 1]
+    );
+  }
+
+  const p = beta(same, total, 3);
+
+  return s[n - 1] === 't'
+    ? p
+    : 1 - p;
 }
 
 // ==========================================
 // ALGORITHM 03
-// ADAPTIVE CONTEXT TREE
+// VARIABLE ORDER TRANSITION CONTEXT
 // ==========================================
 
-function contextTree(s) {
+function transitionContext(s) {
+
+  const n = s.length;
+
+  const z = Array.from(
+    { length: n - 1 },
+
+    (_, i) => Number(
+      s[i + 1] === s[i]
+    )
+
+  ).join('');
 
   let p = 0.5;
 
   for (
-    let k = 1;
-    k <= Math.min(8, s.length - 1);
+    let k = 0;
+    k <= Math.min(6, z.length - 1);
     k++
   ) {
 
-    let t = 0;
-    let n = 0;
+    let same = 0;
+    let total = 0;
 
-    const suffix = s.slice(-k);
+    const suffix =
+      k ? z.slice(-k) : '';
 
-    for (let j = k; j < s.length; j++) {
+    for (
+      let i = k;
+      i < z.length;
+      i++
+    ) {
 
       if (
-        s.slice(j - k, j) !== suffix
+        z.slice(i - k, i) !== suffix
       ) {
         continue;
       }
 
       const w = decay(
-        s.length - 1 - j,
-        45
+        z.length - 1 - i,
+        24
       );
 
-      n += w;
+      total += w;
 
-      t += w * Number(
-        s[j] === 't'
+      same += w * Number(
+        z[i] === '1'
       );
     }
 
-    const prior = 6 + k;
+    const prior = 4 + k;
 
     p =
-      (t + prior * p) /
-      (n + prior);
+      (same + prior * p) /
+      (total + prior);
   }
 
-  return p;
+  return s.at(-1) === 't'
+    ? p
+    : 1 - p;
 }
 
 // ==========================================
 // ALGORITHM 04
-// APPROXIMATE MOTIF RECOGNITION
+// MULTI-LENGTH PATTERN MATCHING
 // ==========================================
 
 function motifs(s) {
 
-  const k = 6;
   const n = s.length;
 
-  if (n < k + 1) {
-    return 0.5;
-  }
-
-  let t = 0;
+  let evidence = 0;
   let total = 0;
 
-  for (let j = k; j < n; j++) {
+  for (const k of [3, 5, 8]) {
 
-    let d = 0;
-
-    for (let h = 1; h <= k; h++) {
-      d += Number(
-        s[j - h] !== s[n - h]
-      );
-    }
-
-    const mirror = d > k / 2;
-
-    d = Math.min(d, k - d);
-
-    if (d > 1) {
+    if (n <= k) {
       continue;
     }
 
-    const w =
-      decay(n - 1 - j, 45) *
-      (d === 0 ? 1 : 0.2);
+    let t = 0;
+    let wSum = 0;
 
-    total += w;
+    for (let i = k; i < n; i++) {
 
-    t += w * Number(
-      (s[j] === 't') !== mirror
-    );
+      let d = 0;
+
+      for (let h = 1; h <= k; h++) {
+
+        d += Number(
+          s[i - h] !== s[n - h]
+        );
+      }
+
+      const mirror = d > k / 2;
+
+      d = Math.min(d, k - d);
+
+      if (
+        d > Math.floor(k / 4)
+      ) {
+        continue;
+      }
+
+      const w =
+        decay(n - 1 - i, 30) *
+        Math.exp(-2 * d);
+
+      wSum += w;
+
+      t += w * Number(
+        (s[i] === 't') !== mirror
+      );
+    }
+
+    const support =
+      wSum / (wSum + 5);
+
+    total += support;
+
+    evidence +=
+      support *
+      (beta(t, wSum, 3) - 0.5);
   }
 
-  return beta(t, total, 5);
+  return (
+    0.5 +
+    evidence / Math.max(1, total)
+  );
 }
 
 // ==========================================
 // ALGORITHM 05
-// REGULARIZED LAG REGRESSION
+// SIGNED LAG EXPERTS
+// ==========================================
+
+function lagExperts(s) {
+
+  const n = s.length;
+
+  let signal = 0;
+  let total = 1;
+
+  for (
+    let k = 1;
+    k <= Math.min(12, n - 5);
+    k++
+  ) {
+
+    let hits = 0;
+    let weight = 0;
+
+    for (let i = k; i < n; i++) {
+
+      const w = decay(
+        n - 1 - i,
+        20
+      );
+
+      weight += w;
+
+      hits += w * Number(
+        s[i] === s[i - k]
+      );
+    }
+
+    const edge =
+      2 * beta(hits, weight, 3) - 1;
+
+    const w =
+      Math.abs(edge) *
+      weight / (weight + 8);
+
+    total += w;
+
+    signal +=
+      w *
+      edge *
+      sign(s[n - k]);
+  }
+
+  return 0.5 + signal / (2 * total);
+}
+
+// ==========================================
+// ALGORITHM 06
+// ONLINE REGULARIZED LOGISTIC REGRESSION
 // ==========================================
 
 function lagRegression(s) {
 
-  const k = 8;
+  const k = 5;
 
   const w = Array(k + 1).fill(0);
 
-  const sigmoid = z =>
-    1 / (1 + Math.exp(-z));
+  const sigmoid = x =>
+    1 / (1 + Math.exp(-x));
 
-  for (let i = k; i < s.length; i++) {
+  const features = i => [
 
-    const x = [
-      1,
+    1,
 
-      ...Array.from(
-        { length: k },
-        (_, j) =>
-          sign(s[i - j - 1])
-      )
-    ];
+    ...Array.from(
+      { length: k },
 
-    const p = sigmoid(
+      (_, j) =>
+        sign(s[i - j - 1])
+    )
+  ];
+
+  const evaluate = x =>
+    sigmoid(
       w.reduce(
         (a, v, j) =>
           a + v * x[j],
@@ -383,128 +487,47 @@ function lagRegression(s) {
       )
     );
 
+  for (
+    let i = k;
+    i < s.length;
+    i++
+  ) {
+
+    const x = features(i);
+
     const error =
-      Number(s[i] === 't') - p;
+      Number(s[i] === 't') -
+      evaluate(x);
 
     for (let j = 0; j < w.length; j++) {
 
-      w[j] +=
-        0.08 *
-        (
-          error * x[j] -
-          0.10 * w[j]
-        );
+      w[j] =
+        0.95 * w[j] +
+        0.12 * error * x[j];
     }
   }
 
-  if (s.length < k) {
-    return 0.5;
-  }
-
-  const x = [
-    1,
-
-    ...Array.from(
-      { length: k },
-      (_, j) =>
-        sign(s[s.length - j - 1])
-    )
-  ];
-
-  return sigmoid(
-    w.reduce(
-      (a, v, j) =>
-        a + v * x[j],
-      0
-    )
+  return evaluate(
+    features(s.length)
   );
 }
 
 // ==========================================
-// ALGORITHM 06
-// ADAPTIVE PERIODIC EXPERTS
-// ==========================================
-
-function periodic(s) {
-
-  let total = 1;
-  let signal = 0;
-
-  for (let k = 2; k <= 12; k++) {
-
-    if (s.length < 2 * k + 3) {
-      continue;
-    }
-
-    let same = 0;
-    let n = 0;
-    let local = 0;
-    let nl = 0;
-
-    for (let j = k; j < s.length; j++) {
-
-      const w = decay(
-        s.length - 1 - j,
-        40
-      );
-
-      const hit = Number(
-        s[j] === s[j - k]
-      );
-
-      same += w * hit;
-      n += w;
-
-      if (j >= s.length - 2 * k) {
-        local += hit;
-        nl++;
-      }
-    }
-
-    const edge =
-      2 * beta(same, n, 5) - 1;
-
-    const recentEdge =
-      2 * beta(local, nl, 2) - 1;
-
-    if (edge * recentEdge <= 0) {
-      continue;
-    }
-
-    const w =
-      Math.abs(edge * recentEdge) *
-      n / (n + 10);
-
-    signal +=
-      w *
-      edge *
-      sign(s[s.length - k]);
-
-    total += w;
-  }
-
-  return 0.5 + signal / (2 * total);
-}
-
-// ==========================================
-// EXACTLY SIX MODELS
+// SIX MODELS
 // ==========================================
 
 const models = [
   frequency,
-  regime,
-  contextTree,
+  runHazard,
+  transitionContext,
   motifs,
-  lagRegression,
-  periodic
+  lagExperts,
+  lagRegression
 ];
 
 // ==========================================
 // ENTROPY DETECTOR
 // ==========================================
-
-// Marginal binary entropy.
-// Not a statistical randomness test.
 
 function entropy(s) {
 
@@ -525,10 +548,6 @@ function entropy(s) {
       (1 - p) * Math.log2(1 - p);
 }
 
-// ==========================================
-// CAUTION FLAG
-// ==========================================
-
 function cautionFlag(s) {
 
   const h = entropy(s);
@@ -540,7 +559,7 @@ function cautionFlag(s) {
 }
 
 // ==========================================
-// ADAPTIVE ENSEMBLE ENGINE V11
+// ADAPTIVE ENSEMBLE ENGINE V12
 // ==========================================
 
 function predict(input) {
@@ -548,6 +567,7 @@ function predict(input) {
   const s = input.slice(-WINDOW);
 
   if (/[^tx]/.test(s)) {
+
     throw new Error(
       'Invalid T/X sequence'
     );
@@ -564,16 +584,11 @@ function predict(input) {
 
   const rewards = Array(m).fill(0);
 
-  const cross = Array.from(
-    { length: m },
-    () => Array(m).fill(0)
-  );
+  const df = decay(1, 6);
+  const ds = decay(1, 24);
 
   let nf = 0;
   let ns = 0;
-
-  const df = decay(1, 15);
-  const ds = decay(1, 50);
 
   // ========================================
   // WALK FORWARD VALIDATION
@@ -581,13 +596,14 @@ function predict(input) {
 
   for (let i = 8; i < s.length; i++) {
 
-    const p = models.map(
-      f => clip(
-        f(s.slice(0, i))
-      )
-    );
+    const prefix = s.slice(0, i);
 
-    const y = s[i] === 't';
+    const y =
+      s[i] === 't' ? 1 : 0;
+
+    const p = models.map(
+      f => clip(f(prefix))
+    );
 
     nf = df * nf + 1;
     ns = ds * ns + 1;
@@ -595,6 +611,7 @@ function predict(input) {
     for (let j = 0; j < m; j++) {
 
       const gain = Math.log(
+
         2 * (y ? p[j] : 1 - p[j])
       );
 
@@ -605,106 +622,55 @@ function predict(input) {
         ds * slow[j] + gain;
 
       // ====================================
-      // BANDIT ONLINE LEARNING
+      // SYMMETRIC ONLINE LEARNING
       // ====================================
 
-      const direction =
-        Math.abs(p[j] - 0.5) < 1e-10
-
-          ? 0
-
-          : (p[j] > 0.5 ? 1 : -1);
-
       rewards[j] =
-        0.95 * rewards[j] +
+
+        df * rewards[j] +
 
         (
-          direction === 0
+          Math.abs(p[j] - 0.5) < 1e-10
 
             ? 0
 
-            : direction === (y ? 1 : -1)
+            : (
+                (p[j] > 0.5) === Boolean(y)
 
-              ? 0.15
+                  ? 1
 
-              : -0.2
+                  : -1
+              )
         );
-
-      for (let k = 0; k < m; k++) {
-
-        cross[j][k] =
-          ds * cross[j][k] +
-
-          (2 * p[j] - 1) *
-          (2 * p[k] - 1);
-      }
     }
   }
 
   // ========================================
-  // MODEL QUALITY
+  // ADAPTIVE MODEL QUALITY
   // ========================================
 
   const quality = fast.map(
     (g, j) =>
 
-      0.65 * g / (nf + 8) +
+      0.7 * g / (nf + 5) +
 
-      0.35 * slow[j] / (ns + 12)
+      0.3 * slow[j] / (ns + 10)
   );
 
-  // ========================================
-  // ADAPTIVE WEIGHTING V11
-  // ========================================
-
-  const raw = quality.map((q, j) => {
-
-    let redundancy = 0;
-
-    for (let k = 0; k < m; k++) {
-
-      if (k !== j) {
-
-        const corr =
-          cross[j][k] /
-
-          Math.sqrt(
-            Math.max(
-              1e-12,
-              cross[j][j] *
-              cross[k][k]
-            )
-          );
-
-        redundancy +=
-          Math.max(0, corr) ** 2;
-      }
-    }
-
-    const bandit = Math.max(
-      0.3,
-
-      Math.min(
-        1.5,
-        1 + rewards[j]
-      )
-    );
-
-    return (
-      bandit *
+  const raw = quality.map(
+    (q, j) =>
 
       Math.exp(
-        Math.max(
-          -8,
-          Math.min(8, 12 * q)
+        bound(
+
+          12 * q +
+          rewards[j] / (nf + 5),
+
+          -5,
+          5
         )
-      ) /
-
-      (1 + 0.5 * redundancy) *
-
-      (0.15 + Math.max(0, q) * 10)
-    );
-  });
+      )
+  );
 
   const total = raw.reduce(
     (a, b) => a + b,
@@ -745,6 +711,7 @@ function predict(input) {
       xiuPoints += xiu;
 
       return {
+
         model: f.name,
 
         probabilityTai: p,
@@ -761,7 +728,7 @@ function predict(input) {
   );
 
   // ========================================
-  // FINAL DECISION
+  // FINAL DIRECTION
   // ========================================
 
   const net =
@@ -775,7 +742,7 @@ function predict(input) {
       : (s.at(-1) === 't' ? 'x' : 't');
 
   // ========================================
-  // STATISTICAL RELIABILITY
+  // SEPARATE STATISTICAL RELIABILITY
   // ========================================
 
   const skill = modelPoints.reduce(
@@ -792,56 +759,59 @@ function predict(input) {
   const reliability =
     positive / (positive + 0.04);
 
-  const strength = Math.min(
-    1,
-    Math.abs(net) / 100
+  // ========================================
+  // MODEL STRENGTH
+  // ========================================
+
+  const strength = bound(
+
+    Math.abs(net) / 100,
+
+    0,
+    1
   );
 
-  const agreement =
+  const agreement = bound(
+
     Math.abs(net) /
 
     Math.max(
       1e-10,
       taiPoints + xiuPoints
-    );
+    ),
+
+    0,
+    1
+  );
 
   // ========================================
-  // SIGNAL SCORE V11: 51-99%
+  // SIGNAL SCORE V12: 51-99%
   // ========================================
 
-  // Model signal score.
-  // NOT calibrated win probability.
-  // No random or forced high scores.
+  // Diem tin hieu cua mo hinh.
+  // Khong phai xac suat thang.
+  // Khong random.
+  // Tach rieng do tin cay thong ke.
 
-  const confidence = Math.max(
-    51,
+  const confidence = bound(
 
-    Math.min(
-      99,
+    Math.round(
 
-      Math.round(
-        51 +
+      51 +
 
-        48 *
+      48 *
 
-        Math.min(
-          1,
-          strength / 0.65
-        ) *
-
-        Math.sqrt(agreement) *
-
-        Math.sqrt(
-          Math.min(
-            1,
-            positive / 0.08
-          )
-        )
+      Math.sqrt(
+        strength * agreement
       )
-    )
+    ),
+
+    51,
+    99
   );
 
   return {
+
     side,
 
     confidence,
@@ -849,6 +819,7 @@ function predict(input) {
     scoreType: 'model_signal_score',
 
     probabilityTai: clip(
+
       0.5 +
       net * reliability / 200
     ),
@@ -861,7 +832,13 @@ function predict(input) {
 
     reliability,
 
-    caution: cautionFlag(s),
+    caution:
+
+      cautionFlag(s) ||
+
+      skill <= 0 ||
+
+      strength < 0.05,
 
     entropy: entropy(s),
 
@@ -878,6 +855,7 @@ function predict(input) {
 function parse(payload) {
 
   if (!Array.isArray(payload.list)) {
+
     throw new Error(
       'API schema: missing list'
     );
@@ -893,14 +871,19 @@ function parse(payload) {
       r.resultTruyenThong;
 
     if (
+
       !Number.isSafeInteger(id) ||
+
       id <= 0 ||
+
       !['TAI', 'XIU'].includes(result)
+
     ) {
       continue;
     }
 
     const dices = (
+
       Array.isArray(r.dices)
 
         ? r.dices
@@ -911,13 +894,18 @@ function parse(payload) {
     ).map(Number);
 
     if (
+
       dices.length !== 3 ||
 
       !dices.every(d =>
+
         Number.isInteger(d) &&
+
         d >= 1 &&
+
         d <= 6
       )
+
     ) {
       continue;
     }
@@ -925,15 +913,18 @@ function parse(payload) {
     const point = Number(r.point);
 
     if (
+
       point !== dices.reduce(
         (a, b) => a + b,
         0
       )
+
     ) {
       continue;
     }
 
     map.set(id, {
+
       id,
 
       result:
@@ -964,12 +955,14 @@ function apply(sessions) {
     db.history.at(-1)?.id || 0;
 
   if (sessions.at(-1).id < last) {
+
     throw new Error(
       'Source behind saved history'
     );
   }
 
   const migration =
+
     db.modelVersion !== VERSION ||
 
     !Number.isSafeInteger(
@@ -985,6 +978,7 @@ function apply(sessions) {
   }
 
   const next = {
+
     ...db,
 
     history: [...db.history],
@@ -1001,7 +995,7 @@ function apply(sessions) {
   };
 
   // ========================================
-  // MODEL VERSION MIGRATION
+  // MODEL MIGRATION
   // ========================================
 
   if (migration) {
@@ -1021,7 +1015,8 @@ function apply(sessions) {
         'six-points-v7',
         'six-points-v8',
         'six-points-v9',
-        'six-points-v10'
+        'six-points-v10',
+        'six-points-v11'
       ].includes(db.modelVersion) &&
 
       Number.isSafeInteger(
@@ -1033,17 +1028,22 @@ function apply(sessions) {
         : sessions[0].id;
 
     const merged = new Map(
+
       next.history.map(
         r => [r.id, r]
       )
     );
 
     for (const r of sessions) {
+
       merged.set(r.id, r);
     }
 
-    next.history = [...merged.values()]
-      .sort((a, b) => a.id - b.id);
+    next.history =
+
+      [...merged.values()].sort(
+        (a, b) => a.id - b.id
+      );
 
   } else {
 
@@ -1082,33 +1082,37 @@ function apply(sessions) {
     });
 
     console.log(
+
       '[CHECK]',
 
       r.id,
 
       old.side === r.result
+
         ? 'DUNG'
+
         : 'SAI'
     );
 
     // ======================================
-    // AUTO RESET ENGINE V11
+    // AUTO RESET ENGINE
     // ======================================
 
-    // Chi dem du doan co co LUU Y.
-    // Du 10 lan luu y.
-    // Sai >= 7, dung <= 3 thi reset.
-    // Lay ngay 15 phien gan nhat.
+    // 10 lan luu y.
+    // Sai >= 7, dung <= 3.
+    // Reset va lay ngay 15 phien.
 
     if (old.caution === true) {
 
       next.cautionResults.push(
+
         Number(
           old.side === r.result
         )
       );
 
       next.cautionResults =
+
         next.cautionResults.slice(
           -RESET_COUNT
         );
@@ -1125,25 +1129,26 @@ function apply(sessions) {
 
       ) {
 
-        // Reset moc phan tich.
-        // Khong xoa thong ke.
-        // Su dung ngay 15 phien gan nhat.
-
         next.modelStart =
+
           sessions.at(-1).id -
+
           MIN_WINDOW + 1;
 
         const merged = new Map(
+
           next.history.map(
             v => [v.id, v]
           )
         );
 
         for (const v of sessions) {
+
           merged.set(v.id, v);
         }
 
         next.history =
+
           [...merged.values()].sort(
             (a, b) => a.id - b.id
           );
@@ -1165,6 +1170,7 @@ function apply(sessions) {
         next.predictions = {};
 
         console.log(
+
           '[RESET]',
 
           r.id,
@@ -1176,7 +1182,7 @@ function apply(sessions) {
   }
 
   // ========================================
-  // FIFO STORAGE MAX 200
+  // FIFO STORAGE
   // ========================================
 
   next.history =
@@ -1189,18 +1195,23 @@ function apply(sessions) {
     String(latest + 1);
 
   // ========================================
-  // RECOVER V10 WAITING STATE
+  // RECOVER LEGACY WAITING STATE
   // ========================================
 
   if (
+
     migration &&
 
-    db.modelVersion === 'six-points-v10' &&
+    [
+      'six-points-v10',
+      'six-points-v11'
+    ].includes(db.modelVersion) &&
 
     recent(
       next.history,
       next.modelStart
     ).length < MIN_WINDOW
+
   ) {
 
     next.modelStart =
@@ -1208,7 +1219,9 @@ function apply(sessions) {
   }
 
   const analysis = recent(
+
     next.history,
+
     next.modelStart
   );
 
@@ -1217,6 +1230,7 @@ function apply(sessions) {
   // ========================================
 
   const prediction =
+
     analysis.length >= MIN_WINDOW
 
       ? (
@@ -1241,6 +1255,7 @@ function apply(sessions) {
   if (prediction) {
 
     console.log(
+
       '[PHIEN]',
 
       latest,
@@ -1253,6 +1268,7 @@ function apply(sessions) {
     );
 
     console.log(
+
       '[DU DOAN]',
 
       name(prediction.side),
@@ -1263,6 +1279,7 @@ function apply(sessions) {
     );
 
     console.log(
+
       '[DIEM TAI]',
 
       prediction.taiPoints?.toFixed(4),
@@ -1273,6 +1290,7 @@ function apply(sessions) {
     );
 
     console.log(
+
       '[PHAN TICH]',
 
       analysis.length + '/200',
@@ -1289,11 +1307,10 @@ function apply(sessions) {
   } else {
 
     console.log(
+
       '[WAITING]',
 
-      analysis.length +
-      '/' +
-      MIN_WINDOW
+      analysis.length + '/' + MIN_WINDOW
     );
   }
 
@@ -1324,6 +1341,7 @@ async function poll() {
     });
 
     if (!res.ok) {
+
       throw new Error(
         'HTTP ' + res.status
       );
@@ -1334,6 +1352,7 @@ async function poll() {
     );
 
     if (!sessions.length) {
+
       throw new Error(
         'No valid sessions'
       );
@@ -1350,7 +1369,9 @@ async function poll() {
     lastError = true;
 
     console.error(
+
       '[POLL ERROR]',
+
       e.message
     );
   }
@@ -1365,12 +1386,17 @@ function output() {
   const r = db.history.at(-1);
 
   const p = r &&
+
     db.predictions[String(r.id + 1)];
 
   if (
+
     !r ||
+
     !p ||
+
     db.modelVersion !== VERSION
+
   ) {
     return null;
   }
@@ -1398,7 +1424,7 @@ function output() {
 }
 
 // ==========================================
-// BEAUTIFUL JSON FORMAT
+// JSON FORMAT
 // ==========================================
 
 function pretty(data) {
@@ -1444,6 +1470,7 @@ app.get(['/', '/api'], (req, res) => {
   if (!data) {
 
     const n = recent(
+
       db.history,
 
       db.modelStart ?? Infinity
@@ -1451,22 +1478,24 @@ app.get(['/', '/api'], (req, res) => {
     ).length;
 
     res.set(
+
       'X-Analysis-Sessions',
 
       String(n)
     );
 
     return res.status(503).json({
+
       error: 'Dang cho du lieu API'
     });
   }
 
-  const p =
-    db.predictions[
-      String(data.dudoanphien)
-    ];
+  const p = db.predictions[
+    String(data.dudoanphien)
+  ];
 
   res.set(
+
     'X-Dotincay-Meaning',
 
     p.scoreType === 'model_signal_score'
@@ -1477,6 +1506,7 @@ app.get(['/', '/api'], (req, res) => {
   );
 
   res.set(
+
     'X-Caution',
 
     p.caution === true
@@ -1491,7 +1521,9 @@ app.get(['/', '/api'], (req, res) => {
   );
 
   return res
+
     .type('application/json')
+
     .send(pretty(data));
 });
 
@@ -1558,7 +1590,9 @@ app.get('/thongke', (req, res) => {
       : null,
 
     chuoi: rows.map(
+
       r => r.correct ? 'W' : 'L'
+
     ).join(''),
 
     chitiet: rows.map(r => ({
@@ -1586,7 +1620,7 @@ app.get('/thongke', (req, res) => {
 });
 
 // ==========================================
-// HEALTH CHECK AND RESET MONITOR
+// HEALTH CHECK
 // ==========================================
 
 app.get('/health', (req, res) => {
@@ -1624,17 +1658,23 @@ app.get('/health', (req, res) => {
     uptime: process.uptime(),
 
     analysisSessions: recent(
+
       db.history,
+
       db.modelStart ?? Infinity
+
     ).length,
 
     cautionCount:
+
       db.cautionResults.length,
 
     resetCount:
+
       db.resetCount,
 
     lastReset:
+
       db.lastReset
   });
 });
@@ -1650,6 +1690,7 @@ async function loop() {
   await poll();
 
   setTimeout(
+
     loop,
 
     Math.max(
@@ -1668,6 +1709,7 @@ if (require.main === module) {
   app.listen(PORT, '0.0.0.0', () => {
 
     console.log(
+
       'LC79 MD5 API ONLINE',
 
       VERSION,
@@ -1678,6 +1720,7 @@ if (require.main === module) {
     );
 
     console.log(
+
       'MODELS:', models.length,
 
       'MIN:', MIN_WINDOW,
